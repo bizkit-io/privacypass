@@ -1,15 +1,22 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { encode } from 'quicvarint';
 import * as v from 'valibot';
+import { suiteOfKeySize, type Suite } from './suite';
 import { IssuerDirectoryWrapperSchema, type IssuerDirectory, type BizkitToken } from './types';
 
-// ristretto255
-const TOKEN_TYPE = new Uint8Array([0, 5]);
+export class IssueError extends Error {
+  readonly status: number;
 
-async function getPublicKeys(serverUrl: string): Promise<IssuerDirectory[]> {
+  constructor(status: number) {
+    super('error from server: ' + status);
+    this.status = status;
+  }
+}
+
+async function getPublicKeys(serverUrl: string, cache: RequestCache): Promise<IssuerDirectory[]> {
   const resp = await fetch(`${serverUrl}/api/user/.well-known/private-token-issuer-directory`, {
     mode: 'cors',
+    cache,
     headers: {
       Accept: 'application/json',
     },
@@ -19,14 +26,31 @@ async function getPublicKeys(serverUrl: string): Promise<IssuerDirectory[]> {
   return parsed['token-keys'];
 }
 
-export async function getServer(serverUrl: string) {
-  const keys = await getPublicKeys(serverUrl);
+/** Uses the browser's HTTP cache, which survives page loads, until a key in it expires. */
+async function getCachedPublicKeys(serverUrl: string): Promise<IssuerDirectory[]> {
+  try {
+    return await getPublicKeys(serverUrl, 'force-cache');
+  } catch {
+    // The cached keys have expired, or something else was cached.
+    return getPublicKeys(serverUrl, 'reload');
+  }
+}
+
+export type Server = Awaited<ReturnType<typeof getServer>>;
+
+export async function getServer(serverUrl: string, refresh = false) {
+  const keys = await (refresh ? getPublicKeys(serverUrl, 'reload') : getCachedPublicKeys(serverUrl));
   const server = keys[0]; // TODO
   const public_key = Uint8Array.fromBase64(server['token-key'], {
     alphabet: 'base64url',
   });
 
+  const suite = suiteOfKeySize(public_key.length);
+  if (!suite) throw new Error('bad public key size: ' + public_key.length);
+
   return {
+    suite,
+    token_key: server['token-key'],
     public_key,
     keyId: sha256(public_key),
     issue_url: new URL(server['issuer-request-uri'], serverUrl).toString(),
@@ -34,17 +58,22 @@ export async function getServer(serverUrl: string) {
   };
 }
 
-export function getChallengeDigest(issuer: string, origin: string): Uint8Array {
+function uint16(value: number): Uint8Array {
+  return Uint8Array.of(value >> 8, value & 0xff);
+}
+
+/** RFC 9577 section 2.1.1: the redemption context has a 1-octet length, the others a 2-octet length. */
+export function getChallengeDigest(suite: Suite, issuer: string, origin: string): Uint8Array {
   const issuerName = utf8ToBytes(issuer);
   const originInfo = utf8ToBytes(origin);
   const redemptionContext = new Uint8Array();
   const bytes = concatBytes(
-    TOKEN_TYPE,
-    encode(issuerName.length, 2),
+    suite.tokenType,
+    uint16(issuerName.length),
     issuerName,
-    encode(redemptionContext.length, 2),
+    Uint8Array.of(redemptionContext.length),
     redemptionContext,
-    encode(originInfo.length, 2),
+    uint16(originInfo.length),
     originInfo,
   );
   return sha256(bytes);
@@ -54,18 +83,28 @@ function truncatedKeyId(keyId: Uint8Array): number {
   return keyId.at(-1)!;
 }
 
-export function tokenInputFromChallenge(nonce: Uint8Array, challengeDigest: Uint8Array, keyId: Uint8Array): Uint8Array {
-  return concatBytes(TOKEN_TYPE, nonce, challengeDigest, keyId);
+export function tokenInputFromChallenge(
+  suite: Suite,
+  nonce: Uint8Array,
+  challengeDigest: Uint8Array,
+  keyId: Uint8Array,
+): Uint8Array {
+  return concatBytes(suite.tokenType, nonce, challengeDigest, keyId);
 }
 
-export function createTokenRequest(keyId: Uint8Array, blinded: Uint8Array): Uint8Array {
-  if (blinded.length !== Number(process.env.TSDOWN_EXPECTED_BLIND_SIZE)) {
+export function createTokenRequest(suite: Suite, keyId: Uint8Array, blinded: Uint8Array): Uint8Array {
+  if (blinded.length !== suite.elementSize) {
     throw new Error('blinded size is wrong: ' + blinded.length);
   }
-  return concatBytes(TOKEN_TYPE, new Uint8Array([truncatedKeyId(keyId)]), new Uint8Array([blinded.length]), blinded);
+  return concatBytes(
+    suite.tokenType,
+    new Uint8Array([truncatedKeyId(keyId)]),
+    new Uint8Array([blinded.length]),
+    blinded,
+  );
 }
 
-export async function server_issue_token(issue_url: string, request_body: Uint8Array): Promise<Uint8Array> {
+export async function server_issue_token(suite: Suite, issue_url: string, request_body: Uint8Array) {
   const result = await fetch(issue_url, {
     method: 'POST',
     mode: 'cors',
@@ -77,25 +116,31 @@ export async function server_issue_token(issue_url: string, request_body: Uint8A
     body: request_body as BodyInit,
   });
 
-  if (result.status !== 200) throw new Error('error from server: ' + result.status);
+  if (result.status !== 200) throw new IssueError(result.status);
 
   const response_body = new Uint8Array(await result.arrayBuffer());
-  if (response_body.byteLength !== Number(process.env.TSDOWN_EXPECTED_RESULT_SIZE)) {
+  // one length byte, the evaluated element and the proof
+  const proofOffset = 1 + suite.elementSize;
+  if (response_body.byteLength !== proofOffset + suite.proofSize) {
     throw new Error('bad response size: ' + response_body.byteLength);
   }
 
-  return response_body;
+  return {
+    evaluated: response_body.slice(1, proofOffset),
+    proof: response_body.slice(proofOffset),
+  };
 }
 
 export function generate_bizkit_token(
+  suite: Suite,
   nonce: Uint8Array,
   challenge_digest: Uint8Array,
   keyId: Uint8Array,
   authenticator: Uint8Array,
   redeem_url: string,
 ): BizkitToken {
-  const token_binary = concatBytes(TOKEN_TYPE, nonce, challenge_digest, keyId, authenticator);
-  const token = token_binary.toBase64({ alphabet: 'base64url' });
+  const token_binary = concatBytes(suite.tokenType, nonce, challenge_digest, keyId, authenticator);
+  const token = token_binary.toBase64({ alphabet: 'base64url', omitPadding: true });
 
   return {
     token,

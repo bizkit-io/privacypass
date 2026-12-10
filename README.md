@@ -2,7 +2,10 @@
 
 Privacy pass implementation for bizkit.io tokens.
 
-Implements the client side of RFC 9578 for Privately Verifiable/ristretto255 tokens only.
+Implements the client side of RFC 9578 for Privately Verifiable tokens with P-384 or ristretto255.
+The size of the issuer's public key decides which one is used.
+
+The issuer's keys are kept in the browser's HTTP cache until they expire.
 Works with bizkit.io servers.
 
 Released under MIT license.

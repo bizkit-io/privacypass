@@ -1,8 +1,9 @@
-import { ristretto255_oprf } from '@noble/curves/ed25519.js';
 import { randomBytes } from '@noble/hashes/utils.js';
 
 import {
   getServer,
+  IssueError,
+  type Server,
   getChallengeDigest,
   tokenInputFromChallenge,
   createTokenRequest,
@@ -13,27 +14,32 @@ import { type BizkitToken } from './types';
 
 export type { BizkitToken };
 
-const voprf = ristretto255_oprf.voprf;
-
 export async function get_token(origin: string, server: string): Promise<BizkitToken> {
-  const { public_key, keyId, issue_url, redeem_url } = await getServer(server);
+  const cached = await getServer(server);
+  try {
+    return await issue_token(origin, cached);
+  } catch (e) {
+    // Not logged in or too many requests: other keys would not help.
+    if (e instanceof IssueError && (e.status === 401 || e.status === 429)) throw e;
+    // The server may have replaced the cached key before it expired.
+    const fresh = await getServer(server, true);
+    if (fresh.token_key === cached.token_key) throw e;
+    return issue_token(origin, fresh);
+  }
+}
+
+async function issue_token(origin: string, server: Server): Promise<BizkitToken> {
+  const { suite, public_key, keyId, issue_url, redeem_url } = server;
 
   const nonce = randomBytes(32);
-  const challenge_digest = getChallengeDigest('bizkit.io', origin);
-  const token_input = tokenInputFromChallenge(nonce, challenge_digest, keyId);
-  const blind = voprf.blind(token_input);
-  const token_request = createTokenRequest(keyId, blind.blinded);
+  const challenge_digest = getChallengeDigest(suite, 'bizkit.io', origin);
+  const token_input = tokenInputFromChallenge(suite, nonce, challenge_digest, keyId);
+  const blind = suite.voprf.blind(token_input);
+  const token_request = createTokenRequest(suite, keyId, blind.blinded);
 
-  const token_reponse = await server_issue_token(issue_url, token_request);
+  const { evaluated, proof } = await server_issue_token(suite, issue_url, token_request);
 
-  const authenticator = voprf.finalize(
-    token_input,
-    blind.blind,
-    token_reponse.slice(1, 33),
-    blind.blinded,
-    public_key,
-    token_reponse.slice(33, 97),
-  );
+  const authenticator = suite.voprf.finalize(token_input, blind.blind, evaluated, blind.blinded, public_key, proof);
 
-  return generate_bizkit_token(nonce, challenge_digest, keyId, authenticator, redeem_url);
+  return generate_bizkit_token(suite, nonce, challenge_digest, keyId, authenticator, redeem_url);
 }

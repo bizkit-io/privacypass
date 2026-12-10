@@ -1,4 +1,5 @@
 import * as v from 'valibot';
+import { suiteOfKeySize } from './suite';
 
 const ExpSchema = v.pipe(
   v.number(),
@@ -27,12 +28,12 @@ const RedeemUrlSchema = v.pipe(
 );
 const PublicKeySchema = v.pipe(
   v.string(),
-  v.length(Number(process.env.TSDOWN_PUBLIC_KEY_LENGTH), 'bad public key'),
   v.custom((input: unknown) => {
     if (typeof input !== 'string') return false;
     if (input.length % 4 === 1) return false;
     return /^[A-Za-z0-9_-]+$/.test(input); // base64url
   }),
+  v.check((input) => suiteOfKeySize(Math.floor((input.length * 3) / 4)) !== undefined, 'bad public key'),
 );
 
 const IssuerDirectorySchema = v.object({
