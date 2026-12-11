@@ -1,6 +1,6 @@
 {
   "name": "@bizkit.io/privacypass",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Privacy pass implementation for bizkit.io.",
   "homepage": "https://github.com/bizkit-io/privacypass#readme",
   "bugs": {
