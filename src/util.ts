@@ -15,8 +15,13 @@ export class IssueError extends Error {
 
 async function getPublicKeys(serverUrl: string, cache: RequestCache): Promise<IssuerDirectory[]> {
   const resp = await fetch(`${serverUrl}/api/user/.well-known/private-token-issuer-directory`, {
+    method: 'GET',
     mode: 'cors',
     cache,
+    redirect: 'error',
+    referrer: '',
+    referrerPolicy: 'no-referrer',
+    signal: AbortSignal.timeout(2000),
     headers: {
       Accept: 'application/json',
     },
@@ -108,6 +113,10 @@ export async function server_issue_token(suite: Suite, issue_url: string, reques
   const result = await fetch(issue_url, {
     method: 'POST',
     mode: 'cors',
+    redirect: 'error',
+    referrer: '',
+    referrerPolicy: 'no-referrer',
+    signal: AbortSignal.timeout(2000),
     headers: {
       Accept: 'application/private-token-response',
       'Content-Type': 'application/private-token-request',
