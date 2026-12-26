@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import * as v from 'valibot';
+import { requestIssuer } from './request';
 import { suiteOfKeySize, type Suite } from './suite';
 import { IssuerDirectoryWrapperSchema, type IssuerDirectory, type BizkitToken } from './types';
 
@@ -14,19 +15,18 @@ export class IssueError extends Error {
 }
 
 async function getPublicKeys(serverUrl: string, cache: RequestCache): Promise<IssuerDirectory[]> {
-  const resp = await fetch(`${serverUrl}/api/user/.well-known/private-token-issuer-directory`, {
+  const { body } = await requestIssuer(`${serverUrl}/api/user/.well-known/private-token-issuer-directory`, {
     method: 'GET',
     mode: 'cors',
     cache,
     redirect: 'error',
     referrer: '',
     referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(2000),
     headers: {
       Accept: 'application/json',
     },
   });
-  const jsonRaw = await resp.json();
+  const jsonRaw = JSON.parse(new TextDecoder().decode(body));
   const parsed = v.parse(IssuerDirectoryWrapperSchema, jsonRaw);
   return parsed['token-keys'];
 }
@@ -110,13 +110,12 @@ export function createTokenRequest(suite: Suite, keyId: Uint8Array, blinded: Uin
 }
 
 export async function server_issue_token(suite: Suite, issue_url: string, request_body: Uint8Array) {
-  const result = await fetch(issue_url, {
+  const { status, body: response_body } = await requestIssuer(issue_url, {
     method: 'POST',
     mode: 'cors',
     redirect: 'error',
     referrer: '',
     referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(2000),
     headers: {
       Accept: 'application/private-token-response',
       'Content-Type': 'application/private-token-request',
@@ -125,9 +124,8 @@ export async function server_issue_token(suite: Suite, issue_url: string, reques
     body: request_body as BodyInit,
   });
 
-  if (result.status !== 200) throw new IssueError(result.status);
+  if (status !== 200) throw new IssueError(status);
 
-  const response_body = new Uint8Array(await result.arrayBuffer());
   // one length byte, the evaluated element and the proof
   const proofOffset = 1 + suite.elementSize;
   if (response_body.byteLength !== proofOffset + suite.proofSize) {
